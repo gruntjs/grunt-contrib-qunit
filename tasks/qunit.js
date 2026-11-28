@@ -113,7 +113,6 @@ module.exports = function(grunt) {
   var combinedRunEnd;
   var failureBuffer = [];
   var browser;
-  var page;
 
   // Get an asset file, local to the root of the project.
   var asset = path.join.bind(null, __dirname, '..');
@@ -140,23 +139,38 @@ module.exports = function(grunt) {
 
   function waitForNextRunEnd(url) {
     return new Promise(function(resolve, reject) {
-      eventBus.once('qunit.on.runEnd', function() { resolve(); });
-      eventBus.once('fail.*', function() { reject(url); });
+      function onRunEnd() {
+        eventBus.off('fail.*', onFail);
+        resolve();
+      }
+      function onFail() {
+        eventBus.off('qunit.on.runEnd', onRunEnd);
+        reject(url);
+      }
+      eventBus.once('qunit.on.runEnd', onRunEnd);
+      eventBus.once('fail.*', onFail);
     });
   }
 
   // QUnit events.
   eventBus.on('qunit.on.testStart', function(testStart) {
+    if (options && options.shards > 1) {
+      return;
+    }
     var name = testStart.fullName.join(' > ');
     grunt.verbose.write(name + '...');
   });
 
   eventBus.on('qunit.on.testEnd', function(testEnd) {
     var testPassed = (testEnd.status !== 'failed');
+    var name = testEnd.fullName.join(' > ');
     if (testPassed) {
       // plainly "passed", or "skipped", or expected-failing "todo".
       //
       // Either complete the verbose testStart line, or continue dot progress.
+      if (options && options.shards > 1) {
+        grunt.verbose.write(name + '...');
+      }
       grunt.verbose.ok().or.write('.');
       return;
     }
@@ -172,10 +186,12 @@ module.exports = function(grunt) {
     }
 
     if (grunt.option('verbose')) {
+      if (options && options.shards > 1) {
+        grunt.verbose.write(name + '...');
+      }
       grunt.log.error();
       grunt.log.error(failure);
     } else {
-      var name = testEnd.fullName.join(' > ');
       failureBuffer.push(name + '\n' + failure);
       grunt.log.write('F'.red);
     }
@@ -223,6 +239,15 @@ module.exports = function(grunt) {
     combinedRunEnd.status = 'failed';
   });
 
+  eventBus.on('fail.shards', function(version) {
+    grunt.log.writeln();
+    grunt.log.error(
+      'The "shards" option requires QUnit 2.25.0 or later (found QUnit ' + version + ').'
+    );
+
+    combinedRunEnd.status = 'failed';
+  });
+
   eventBus.on('qunit.on.error', function(err) {
     // It is the responsibility of QUnit to ensure a run is marked as failure
     // if there are (unexpected) messages received from window.onerror.
@@ -256,7 +281,7 @@ module.exports = function(grunt) {
     // Chrome sandbox is incompatible with Docker and most CI environments
     var defaultChromiumArgs = (
       process.env.CHROMIUM_FLAGS || (process.env.CI ? '--no-sandbox' : '')
-    ).split(' ');
+    ).split(' ').filter(Boolean);
 
     // Merge task-specific and/or target-specific options with these defaults.
     options = this.options({
@@ -271,8 +296,23 @@ module.exports = function(grunt) {
       console: true,
       // Do not use an HTTP base by default
       httpBase: false,
-      summaryOnly: false
+      summaryOnly: false,
+      // Number of parallel Chrome tabs to shard each URL across
+      shards: 1
     });
+
+    var rawShards = grunt.option('shards') !== undefined ? grunt.option('shards') : options.shards;
+    var shards = typeof rawShards === 'boolean' ? NaN : Number(rawShards);
+    if (!Number.isInteger(shards) || shards < 1) {
+      grunt.fail.fatal('The "shards" option must be a positive integer.');
+    }
+    options.shards = shards;
+
+    var shardChromiumArgs = shards > 1 ? [
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding'
+    ] : [];
     var puppeteerLaunchOptions = Object.assign(
       {
         headless: true,
@@ -280,6 +320,14 @@ module.exports = function(grunt) {
       },
       options.puppeteer
     );
+    if (shardChromiumArgs.length) {
+      var existingArgs = puppeteerLaunchOptions.args || [];
+      puppeteerLaunchOptions.args = existingArgs.concat(
+        shardChromiumArgs.filter(function(flag) {
+          return existingArgs.indexOf(flag) === -1;
+        })
+      );
+    }
 
     // This task is asynchronous.
     var done = this.async();
@@ -298,6 +346,15 @@ module.exports = function(grunt) {
       }
     }
 
+    var shardContent = shards > 1 ? fs.readFileSync(asset('chrome/shard.js'), 'utf8') : null;
+    var bridgeScript =
+      'if (window.QUnit) {\n' +
+        bridgContents.join(';') +
+        '\n} else {\n' +
+        'document.addEventListener("DOMContentLoaded", function() {\n' +
+        bridgContents.join(';') +
+        '\n});\n}\n';
+
     var unformedUrls;
     if (options.httpBase) {
       // If URLs are explicitly referenced, use them still
@@ -315,10 +372,17 @@ module.exports = function(grunt) {
     function finishTask(success) {
       // Close the puppeteer browser
       if (browser) {
-        browser.close();
+        var b = browser;
+        browser = null;
+        b.close().then(function() {
+          done(success);
+        }, function() {
+          done(success);
+        });
+      } else {
+        // Finish the task
+        done(success);
       }
-      // Finish the task
-      done(success);
     }
 
     // For console output and eventBus, keep original short strings as configured by
@@ -370,81 +434,215 @@ module.exports = function(grunt) {
     // Reset combined data.
     combinedRunEnd = createRunEnd();
 
+    var currentRun = null;
+
+    function dispatchPageMessage(shardIndex, args) {
+      if (shards === 1) {
+        eventBus.emit.apply(eventBus, args);
+      } else if (currentRun) {
+        currentRun.onMessage(shardIndex, args);
+      }
+    }
+
+    async function setupPage(targetPage, shardIndex) {
+      // emit events published in bridge.js.
+      // This function exposure survives url navigations.
+      await targetPage.exposeFunction('__grunt_contrib_qunit__', function() {
+        dispatchPageMessage(shardIndex, [].slice.call(arguments));
+      });
+
+      // Pass through the console logs if instructed
+      if (options.console) {
+        targetPage.on('console', function(msg) {
+          // The `msg` is a puppeteer.ConsoleMessage, which represents the console call
+          // including multple arguments passed to it.
+          //
+          // msg.text() formats the arguments into a naive newline-joined string, and
+          // includes error objects as a useless "JSHandle@error".
+          //
+          // msg.args() returns a JSHandle object for each argument, but all its
+          // evaluation features happen asynchronously via the browser, and in this
+          // event handler we can't await those easily as the grunt output will have
+          // moved on to other tests. If we want to print these, we'd have to refactor
+          // this so that the for-loop over "urls" below is aware of async code here.
+          // For now, we just let the useless "JSHandle" through and rely on developers
+          // to stringify any useful information ahead of time, e.g. `console.warn(String(err))`.
+          //
+          // Ref https://pptr.dev/#?product=Puppeteer&version=v9.0.0&show=api-class-consolemessage
+          var colors = {
+            'error': 'red',
+            'warning': 'yellow'
+          };
+          var txt = msg.text();
+          var color = colors[msg.type()];
+          grunt.log.writeln(color ? txt[color] : txt);
+          // grunt.log.writeln(`${msg.location().url}:${msg.location().lineNumber}`.gray); // debug
+        });
+      }
+
+      // Surface uncaught exceptions
+      // Ref https://pptr.dev/#?product=Puppeteer&version=v9.0.0&show=api-event-pageerror
+      targetPage.on('pageerror', function(err) {
+        dispatchPageMessage(shardIndex, ['error.onError', err]);
+      });
+
+      if (shards > 1) {
+        await targetPage.evaluateOnNewDocument(
+          'self.__grunt_contrib_qunit_shard__ = ' +
+          JSON.stringify({ index: shardIndex, count: shards }) + ';\n' +
+          shardContent
+        );
+      }
+
+      // Whenever a page is loaded with a new document, before scripts execute, inject the bridge file.
+      // Tell the client that when DOMContentLoaded fires, it needs to tell this
+      // script to inject the bridge. This should ensure that the bridge gets
+      // injected before any other DOMContentLoaded or window.load event handler.
+      await targetPage.evaluateOnNewDocument(bridgeScript);
+
+      return targetPage;
+    }
+
+    async function runUrlSharded(pages, shortUrl, url) {
+      var urlRunEnd = createRunEnd();
+      var firstBeginTime = 0;
+      var emittedBegin = false;
+      var urlAborted = false;
+      var shardStates = pages.map(function() {
+        return {
+          settled: false,
+          resolve: null,
+          reject: null
+        };
+      });
+
+      currentRun = {
+        onMessage: function(shardIndex, args) {
+          if (urlAborted) {
+            return;
+          }
+          var eventName = args[0];
+          var state = shardStates[shardIndex];
+
+          if (eventName === 'qunit.begin') {
+            if (!firstBeginTime) {
+              firstBeginTime = Date.now();
+            }
+            if (!emittedBegin) {
+              emittedBegin = true;
+              eventBus.emit('qunit.begin');
+            }
+            return;
+          }
+
+          if (eventName === 'qunit.done') {
+            return;
+          }
+
+          if (eventName === 'qunit.on.runEnd') {
+            if (!state.settled) {
+              state.settled = true;
+              state.resolve(args[1]);
+            }
+            return;
+          }
+
+          if (eventName.indexOf('fail.') === 0) {
+            if (state.settled) {
+              return;
+            }
+            state.settled = true;
+            urlAborted = true;
+            eventBus.emit.apply(eventBus, args);
+            state.reject(shortUrl);
+            return;
+          }
+
+          eventBus.emit.apply(eventBus, args);
+        }
+      };
+
+      var shardPromises = pages.map(function(shardPage, shardIndex) {
+        var state = shardStates[shardIndex];
+        var waitPromise = new Promise(function(resolve, reject) {
+          state.resolve = resolve;
+          state.reject = reject;
+        });
+
+        return Promise.all([
+          waitPromise,
+          shardPage.goto(url, { timeout: options.timeout })
+        ]).then(function(results) {
+          return results[0];
+        });
+      });
+
+      var shardRunEnds;
+      try {
+        shardRunEnds = await Promise.all(shardPromises);
+      } finally {
+        currentRun = null;
+      }
+
+      var maxShardRuntime = 0;
+      for (var s = 0; s < shardRunEnds.length; s++) {
+        combineRunEnd(urlRunEnd, shardRunEnds[s]);
+        if (shardRunEnds[s].runtime > maxShardRuntime) {
+          maxShardRuntime = shardRunEnds[s].runtime;
+        }
+      }
+      urlRunEnd.runtime = firstBeginTime ?
+        Math.max(Date.now() - firstBeginTime, maxShardRuntime) :
+        maxShardRuntime;
+
+      if (urlRunEnd.testCounts.total === 0 && urlRunEnd.status === 'passed') {
+        var failOnZeroTests = await pages[0].evaluate(
+          '!self.__grunt_contrib_qunit_shard__ || ' +
+          'self.__grunt_contrib_qunit_shard__.failOnZeroTests !== false'
+        );
+        if (failOnZeroTests) {
+          urlRunEnd.status = 'failed';
+          eventBus.emit('qunit.on.error', 'Error: No tests were run.');
+        }
+      }
+
+      eventBus.emit('qunit.on.runEnd', urlRunEnd);
+      eventBus.emit('qunit.done');
+    }
+
     // Instantiate headless browser
     puppeteer.launch(puppeteerLaunchOptions)
-      .then(function(b) {
+      .then(async function(b) {
         browser = b;
-        return b.newPage();
-      })
-      .then(function(p) {
-        page = p;
-        // emit events published in bridge.js.
-        // This function exposure survives url navigations.
-        return page.exposeFunction('__grunt_contrib_qunit__', function() {
-          eventBus.emit.apply(eventBus, [].slice.call(arguments));
-        });
-      })
-      .then(async function() {
-        // Pass through the console logs if instructed
-        if (options.console) {
-          page.on('console', function(msg) {
-            // The `msg` is a puppeteer.ConsoleMessage, which represents the console call
-            // including multple arguments passed to it.
-            //
-            // msg.text() formats the arguments into a naive newline-joined string, and
-            // includes error objects as a useless "JSHandle@error".
-            //
-            // msg.args() returns a JSHandle object for each argument, but all its
-            // evaluation features happen asynchronously via the browser, and in this
-            // event handler we can't await those easily as the grunt output will have
-            // moved on to other tests. If we want to print these, we'd have to refactor
-            // this so that the for-loop over "urls" below is aware of async code here.
-            // For now, we just let the useless "JSHandle" through and rely on developers
-            // to stringify any useful information ahead of time, e.g. `console.warn(String(err))`.
-            //
-            // Ref https://pptr.dev/#?product=Puppeteer&version=v9.0.0&show=api-class-consolemessage
-            var colors = {
-              'error': 'red',
-              'warning': 'yellow'
-            };
-            var txt = msg.text();
-            var color = colors[msg.type()];
-            grunt.log.writeln(color ? txt[color] : txt);
-            // grunt.log.writeln(`${msg.location().url}:${msg.location().lineNumber}`.gray); // debug
-          });
+        var pages;
+        if (shards === 1) {
+          pages = [await setupPage(await b.newPage(), 0)];
+        } else {
+          pages = await Promise.all(
+            Array.from({ length: shards }, async function(_, shardIndex) {
+              var context = await b.createBrowserContext();
+              var shardPage = await context.newPage();
+              return setupPage(shardPage, shardIndex);
+            })
+          );
         }
-
-        // Surface uncaught exceptions
-        // Ref https://pptr.dev/#?product=Puppeteer&version=v9.0.0&show=api-event-pageerror
-        page.on('pageerror', function(err) {
-          eventBus.emit('error.onError', err);
-        });
-
-        // Whenever a page is loaded with a new document, before scripts execute, inject the bridge file.
-        // Tell the client that when DOMContentLoaded fires, it needs to tell this
-        // script to inject the bridge. This should ensure that the bridge gets
-        // injected before any other DOMContentLoaded or window.load event handler.
-        page.evaluateOnNewDocument(
-          'if (window.QUnit) {\n' +
-            bridgContents.join(';') +
-            '\n} else {\n' +
-            'document.addEventListener("DOMContentLoaded", function() {\n' +
-            bridgContents.join(';') +
-            '\n});\n}\n'
-        );
 
         for (const [shortUrl, url] of urls) {
           // Reset current module.
           grunt.event.emit('qunit.spawn', shortUrl);
           grunt.verbose.subhead('Testing ' + shortUrl + ' ').or.write('Testing ' + shortUrl + ' ');
 
-          await Promise.all([
-            // Setup "once" listener for qunit.done / fail events
-            waitForNextRunEnd(shortUrl),
+          if (shards === 1) {
+            await Promise.all([
+              // Setup "once" listener for qunit.done / fail events
+              waitForNextRunEnd(shortUrl),
 
-            // Navigate to the url to be tested
-            page.goto(url, { timeout: options.timeout })
-          ]);
+              // Navigate to the url to be tested
+              pages[0].goto(url, { timeout: options.timeout })
+            ]);
+          } else {
+            await runUrlSharded(pages, shortUrl, url);
+          }
         }
       })
       .then(function() {

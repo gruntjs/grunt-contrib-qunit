@@ -130,6 +130,12 @@ Default: `false`
 
 Fail a test when the global namespace is polluted. See the [`QUnit.config.noglobals`](https://api.qunitjs.com/config/noglobals/) for more information.
 
+#### shards
+Type: `Number`  
+Default: `1`
+
+The number of parallel tabs to shard each test URL across within the same Chrome instance. When greater than `1`, each shard runs in an isolated browser context and executes a deterministic subset of tests using [`QUnit.config.testFilter`](https://qunitjs.com/api/config/testFilter/) (requires QUnit 2.25.0 or later). Background timer throttling is automatically disabled in Chrome when sharding is enabled.
+
 ### Command line options
 
 #### Filtering by module name: `--modules`
@@ -143,6 +149,12 @@ Will run the module `foo`. You can specify one or multiple, comma-separated modu
 `grunt qunit --seed="a-string"`
 
 Specify the seed to pass to QUnit, to run tests in random, but deterministic order. See [`QUnit.config.seed`](https://api.qunitjs.com/config/seed/) docs for more information.
+
+#### Sharding tests across parallel tabs: `--shards`
+
+`grunt qunit --shards=4`
+
+Shard each test URL across the given number of parallel Chrome tabs, overriding the `shards` task option. Requires QUnit 2.25.0 or later.
 
 ### Usage examples
 

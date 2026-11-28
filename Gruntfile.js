@@ -71,6 +71,36 @@ module.exports = function(grunt) {
             'http://localhost:9000/test/qunit_circular_object.html'
           ]
         }
+      },
+      shards: {
+        options: {
+          shards: 2,
+          urls: [
+            'http://localhost:9000/test/qunit_shards.html'
+          ]
+        }
+      },
+      shardsMoreThanTests: {
+        options: {
+          shards: 4,
+          urls: [
+            'http://localhost:9000/test/qunit_basic1.html'
+          ]
+        }
+      },
+      shardsFiles: {
+        options: {
+          shards: 2
+        },
+        src: 'test/qunit_basic1.html'
+      },
+      shardsFilter: {
+        options: {
+          shards: 2,
+          urls: [
+            'http://localhost:9000/test/qunit_shards_filter.html'
+          ]
+        }
       }
     },
     shell: {
@@ -123,6 +153,26 @@ module.exports = function(grunt) {
               /Message: fail with circular expected\.\n>> Actual: \{\}\n>> Expected: \[object Object\]/.test(stdout)) {
             cb(err !== null);
 
+          // qunit:shards (--shards=3 and --verbose)
+          } else if (/test\/qunit_shards\.html/.test(stdout) &&
+              /6 tests completed.*, with 0 failed, 1 skipped, and 1 todo\./.test(stdout) &&
+              (!stdout.includes('--verbose') || stdout.includes('moduleA > sync test 1...OK'))) {
+            cb(err === null);
+
+          // qunit:shardsFilter
+          } else if (/test\/qunit_shards_filter\.html/.test(stdout) &&
+              /2 tests completed.*, with 0 failed, 0 skipped, and 0 todo\./.test(stdout)) {
+            cb(err === null);
+
+          // qunit:failShardsInvalid
+          } else if (stdout.includes('The "shards" option must be a positive integer.')) {
+            cb(err !== null);
+
+          // qunit:failShardsUnsupported
+          } else if (/test\/qunit_shards_unsupported\.html/.test(stdout) &&
+              stdout.includes('The "shards" option requires QUnit 2.25.0 or later (found QUnit 2.24.0).')) {
+            cb(err !== null);
+
           } else {
             cb(false);
           }
@@ -138,11 +188,35 @@ module.exports = function(grunt) {
       circularObject: {
         command: 'grunt qunit:circularObject'
       },
+      shards: {
+        command: 'grunt qunit:shards --shards=3'
+      },
+      shardsVerbose: {
+        command: 'grunt qunit:shards --shards=2 --verbose'
+      },
+      shardsModules: {
+        command: 'grunt qunit:modules --modules="module1" --shards=2'
+      },
+      shardsFilter: {
+        command: 'grunt qunit:shardsFilter'
+      },
       failAssert: {
         command: 'grunt qunit:failAssert --with-failing'
       },
+      failShardsAssert: {
+        command: 'grunt qunit:failAssert --shards=2 --with-failing'
+      },
       failNoTests: {
         command: 'grunt qunit:failNoTests --with-failing'
+      },
+      failShardsNoTests: {
+        command: 'grunt qunit:failNoTests --shards=2 --with-failing'
+      },
+      failShardsInvalid: {
+        command: 'grunt qunit:urls --shards=0'
+      },
+      failShardsUnsupported: {
+        command: 'grunt qunit:failShardsUnsupported --shards=2 --with-failing'
       },
       failTestTimeout: {
         command: 'grunt qunit:failTestTimeout --with-failing'
@@ -158,6 +232,9 @@ module.exports = function(grunt) {
       },
       failPageTimeout: {
         command: 'grunt qunit:failPageTimeout --with-failing'
+      },
+      failShardsPageTimeout: {
+        command: 'grunt qunit:failPageTimeout --shards=2 --with-failing'
       }
     }
 
@@ -215,6 +292,13 @@ module.exports = function(grunt) {
         ]
       }
     });
+    grunt.config.set('qunit.failShardsUnsupported', {
+      options: {
+        urls: [
+          'http://localhost:9000/test/qunit_shards_unsupported.html'
+        ]
+      }
+    });
   }
 
   // Build a mapping of url success counters.
@@ -239,13 +323,15 @@ module.exports = function(grunt) {
     var difflet = require('difflet')({indent: 2, comment: true});
     var actual = successes;
     var expected = {
-      'test/qunit_basic1.html': 3,
+      'test/qunit_basic1.html': 4,
       'test/qunit_basic2.html': 3,
-      'http://localhost:9000/test/qunit_basic1.html': 2,
+      'http://localhost:9000/test/qunit_basic1.html': 3,
       'http://localhost:9000/test/qunit_noglobals.html?foo=bar&noglobals=true': 1,
       'http://localhost:9000/test/qunit_modules.html': 1,
       'http://localhost:9000/test/qunit_seed.html': 1,
-      'http://localhost:9000/test/qunit_circular_object.html': 1
+      'http://localhost:9000/test/qunit_circular_object.html': 1,
+      'http://localhost:9000/test/qunit_shards.html': 1,
+      'http://localhost:9000/test/qunit_shards_filter.html': 1
     };
     try {
       assert.deepEqual(actual, expected, 'Actual should match expected.');

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Sharded Custom Filter Test Suite</title>
+  <link rel="stylesheet" href="../node_modules/qunit/qunit/qunit.css" media="screen">
+  <script src="../node_modules/qunit/qunit/qunit.js"></script>
+</head>
+<body>
+  <div id="qunit"></div>
+  <div id="qunit-fixture"></div>
+  <script>
+    QUnit.config.testFilter = function(testInfo) {
+      return testInfo.testName.indexOf('include') !== -1;
+    };
+
+    QUnit.test('include 1', function(assert) {
+      assert.ok(true);
+    });
+    QUnit.test('exclude 1', function(assert) {
+      assert.ok(false, 'should be excluded by user testFilter');
+    });
+    QUnit.test('include 2', function(assert) {
+      assert.ok(true);
+    });
+    QUnit.test('exclude 2', function(assert) {
+      assert.ok(false, 'should be excluded by user testFilter');
+    });
+  </script>
+</body>
+</html>
