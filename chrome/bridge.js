@@ -26,13 +26,14 @@
     lastMessage = performance.now();
   }
 
+  var timeoutId;
   if (self.__grunt_contrib_qunit_timeout__) {
-    setTimeout(function checkTimeout() {
+    timeoutId = setTimeout(function checkTimeout() {
       if ((performance.now() - lastMessage) > self.__grunt_contrib_qunit_timeout__) {
         sendMessage('fail.timeout');
       } else {
         // Keep checking
-        setTimeout(checkTimeout, 1000);
+        timeoutId = setTimeout(checkTimeout, 1000);
       }
     }, 1000);
   }
@@ -91,6 +92,10 @@
   }
 
   QUnit.on('runEnd', function(obj) {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
     // Re-create object to strip out large 'tests' field (deprecated).
     sendMessage('qunit.on.runEnd', {
       testCounts: obj.testCounts,
